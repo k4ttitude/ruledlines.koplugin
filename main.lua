@@ -1,5 +1,6 @@
 local Blitbuffer = require("ffi/blitbuffer")
 local Dispatcher = require("dispatcher")
+local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
@@ -19,10 +20,8 @@ local RuledLines = WidgetContainer:extend{
     is_doc_only = true,
 }
 
--- All settings reads and writes go through these two functions, so per-book
--- settings only need changes here.
-local function loadSettings()
-    local saved = G_reader_settings:readSetting(SETTINGS_KEY)
+-- Fills gaps and clamps bad values in a saved settings table.
+local function normalize(saved)
     local s = {}
     for k, v in pairs(DEFAULTS) do s[k] = v end
     if type(saved) ~= "table" then return s end
@@ -35,17 +34,44 @@ local function loadSettings()
     return s
 end
 
-local function saveSettings(s)
-    G_reader_settings:saveSetting(SETTINGS_KEY, s)
-end
-
 function RuledLines:init()
     -- Fixed-layout documents (PDF, CBZ) have no reflowed text lines.
     if not self.ui.rolling then return end
-    self.settings = loadSettings()
+    self:loadSettings()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     self.ui.view:registerViewModule("ruledlines", self)
+end
+
+-- This book's settings if it has any, else the defaults for new books (the
+-- same key in G_reader_settings), else the built-in defaults.
+function RuledLines:loadSettings()
+    local book = self.ui.doc_settings:readSetting(SETTINGS_KEY)
+    self.has_book_settings = type(book) == "table"
+    self.settings = normalize(book or G_reader_settings:readSetting(SETTINGS_KEY))
+end
+
+function RuledLines:redraw()
+    UIManager:setDirty(self.ui.view.dialog, "partial")
+end
+
+-- Every change, from the menu or a gesture, belongs to this book only.
+function RuledLines:set(field, value)
+    self.settings[field] = value
+    self.ui.doc_settings:saveSetting(SETTINGS_KEY, self.settings)
+    self.has_book_settings = true
+    self:redraw()
+end
+
+function RuledLines:saveAsDefault()
+    G_reader_settings:saveSetting(SETTINGS_KEY, normalize(self.settings))
+    UIManager:show(InfoMessage:new{ text = _("New books will use these settings."), timeout = 2 })
+end
+
+function RuledLines:resetBook()
+    self.ui.doc_settings:delSetting(SETTINGS_KEY)
+    self:loadSettings()
+    self:redraw()
 end
 
 function RuledLines:onDispatcherRegisterActions()
@@ -55,12 +81,6 @@ function RuledLines:onDispatcherRegisterActions()
         title = _("Toggle ruled lines"),
         rolling = true,
     })
-end
-
-function RuledLines:set(field, value)
-    self.settings[field] = value
-    saveSettings(self.settings)
-    UIManager:setDirty(self.ui.view.dialog, "partial")
 end
 
 function RuledLines:onToggleRuledLines()
@@ -215,6 +235,8 @@ function RuledLines:addToMainMenu(menu_items)
             callback = function() self:set("style", style) end,
         }
     end
+    local offset = self:stepper("offset", _("Vertical offset: %1 px"))
+    offset.separator = true
     menu_items.ruledlines = {
         text = _("Ruled lines"),
         sorting_hint = "typeset",
@@ -226,7 +248,21 @@ function RuledLines:addToMainMenu(menu_items)
             },
             { text = _("Style"), sub_item_table = styles },
             self:stepper("thickness", _("Thickness: %1 px")),
-            self:stepper("offset", _("Vertical offset: %1 px")),
+            offset,
+            {
+                text = _("Use these settings for new books"),
+                keep_menu_open = true,
+                callback = function() self:saveAsDefault() end,
+            },
+            {
+                text = _("Reset this book to the default"),
+                keep_menu_open = true,
+                enabled_func = function() return self.has_book_settings end,
+                callback = function(menu)
+                    self:resetBook()
+                    menu:updateItems()
+                end,
+            },
         },
     }
 end
